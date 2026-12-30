@@ -4,6 +4,7 @@ export type JsonObject = { [key: string]: JsonValue };
 
 export type RouteAccess = "read-only" | "workspace-write" | "inherit";
 export type Access = Exclude<RouteAccess, "inherit"> | "danger-full-access";
+export type ApprovalPolicy = "on-request" | "never";
 
 /** Obtained from the MCP host on this call, never from tool arguments. */
 export interface HostPermissions {
@@ -39,6 +40,7 @@ export interface RouteConfig {
   envHttpHeaders: Record<string, string>;
   tags: string[];
   maxAccess: RouteAccess;
+  approvalPolicy?: ApprovalPolicy;
   reasoningEffort?: ReasoningEffort;
 }
 

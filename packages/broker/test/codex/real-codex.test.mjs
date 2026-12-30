@@ -128,7 +128,7 @@ class McpClient {
 
 // Writes a two-route Broker configuration. Both routes point at the mock, on
 // different base paths, so every request shows which route sent it.
-async function prepareInstallation(mock, maxAccess = "read-only") {
+async function prepareInstallation(mock, maxAccess = "read-only", routeExtra = {}) {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), "mixagents-broker-codex-")));
   const installation = {
     root,
@@ -153,6 +153,7 @@ async function prepareInstallation(mock, maxAccess = "read-only") {
       baseUrl: `${mock.origin}/${id}/v1`,
       envKey: route.key,
       maxAccess,
+      ...routeExtra,
     };
   }
   await writeFile(
@@ -217,7 +218,7 @@ async function stopProcess(child) {
 
 // Starts one Broker MCP server over an installation. Two servers over one
 // installation share its data directory.
-async function launchBroker(installation) {
+async function launchBroker(installation, { elicitation = true } = {}) {
   const child = spawn(process.execPath, [serverPath], {
     env: testEnvironment(installation),
     stdio: ["pipe", "pipe", "pipe"],
@@ -228,7 +229,7 @@ async function launchBroker(installation) {
   const client = new McpClient(child);
   await client.request("initialize", {
     protocolVersion: "2025-11-25",
-    capabilities: { elicitation: {} },
+    capabilities: elicitation ? { elicitation: {} } : {},
     clientInfo: { name: "broker-codex-check", version: "1" },
   });
   client.notify("notifications/initialized");
@@ -748,4 +749,28 @@ describe("two Broker processes on one data directory", () => {
       assert.equal(continued.output, "mock final: after-crash");
     },
   );
+});
+
+describe("fixed route with approvalPolicy=never on a client without elicitation", () => {
+  let installed;
+  let noElicitBroker;
+
+  before(async () => {
+    installed = await prepareInstallation(mock, "workspace-write", { approvalPolicy: "never" });
+    await writeFile(path.join(installed.workspace, "probe.txt"), "READ_PROBE_OK_7193\n", "utf8");
+    noElicitBroker = await launchBroker(installed, { elicitation: false });
+  });
+
+  after(async () => {
+    await noElicitBroker?.close();
+    if (installed) await rm(installed.root, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  promise("runs a compound read command in read-only sandbox without elicitation or interruption", async () => {
+    const spawned = await noElicitBroker.spawn("alpha", "Read probe.txt. [[mock:read-file]]");
+    const waited = await noElicitBroker.wait(spawned.agentId);
+    assert.equal(waited.status, "completed", JSON.stringify(waited));
+    assert.match(waited.output ?? "", /READ_PROBE_OK_7193/, JSON.stringify(waited));
+    assert.deepEqual(noElicitBroker.elicitations, []);
+  });
 });

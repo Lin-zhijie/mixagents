@@ -93,7 +93,7 @@ codex plugin add mixagents-broker@mixagents
 
 ### 权限模式与继承沙箱
 
-固定权限路线默认只读；设 `"maxAccess": "workspace-write"` 后，派发时传 `access: "workspace-write"` 即可修改文件。
+固定权限路线默认只读、审批策略默认 `"approvalPolicy": "on-request"`；设 `"maxAccess": "workspace-write"` 后，派发时传 `access: "workspace-write"` 即可修改文件。对于不支持 MCP elicitation 审批弹窗的宿主，可在固定权限路线上显式配置 `"approvalPolicy": "never"`，让 worker 严格在沙箱内免审批执行，Broker 会拒绝任何沙箱外提权请求。
 
 如果想省去逐个目录确认、让某条可信路线直接跟随当前 Codex 会话的沙箱，可以把它的 `maxAccess` 设为 `"inherit"`（需要 Codex `0.179+` 提供的内置本地 stdio 沙箱元数据）：
 

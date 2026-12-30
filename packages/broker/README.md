@@ -91,7 +91,7 @@ Runtime state lives in `~/.local/state/mixagents-broker` (`%LOCALAPPDATA%\MixAge
 
 ### Access modes and inheriting the host sandbox
 
-Fixed routes default to `read-only`; set `"maxAccess": "workspace-write"` to allow explicit write requests.
+Fixed routes default to `read-only` and `approvalPolicy: "on-request"`; set `"maxAccess": "workspace-write"` to allow explicit write requests. For MCP hosts that cannot show approval prompts (no MCP elicitation), set `"approvalPolicy": "never"` on a fixed route to run strictly inside its sandbox without interactive approvals; Broker refuses sandbox-escape requests on such routes.
 
 On a trusted route, setting `"maxAccess": "inherit"` follows the calling Codex session's built-in sandbox metadata (Codex `0.179+`) so you don't need `workspaceRoots` or directory prompts for nested worktrees:
 

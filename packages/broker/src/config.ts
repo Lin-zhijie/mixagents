@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { BrokerError } from "./errors.js";
 import type {
   Access,
+  ApprovalPolicy,
   BrokerConfig,
   HostPermissions,
   ReasoningEffort,
@@ -18,6 +19,7 @@ import type {
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ACCESS_VALUES = new Set<RouteAccess>(["read-only", "workspace-write", "inherit"]);
+const APPROVAL_POLICY_VALUES = new Set<ApprovalPolicy>(["on-request", "never"]);
 const EFFORT_VALUES = new Set<ReasoningEffort>([
   "low",
   "medium",
@@ -370,6 +372,23 @@ function parseRoute(id: string, value: unknown): RouteConfig {
       `routes.${id}.maxAccess must be read-only, workspace-write or inherit`,
     );
   }
+  const approvalPolicyValue = value.approvalPolicy;
+  if (
+    approvalPolicyValue !== undefined &&
+    (typeof approvalPolicyValue !== "string" ||
+      !APPROVAL_POLICY_VALUES.has(approvalPolicyValue as ApprovalPolicy))
+  ) {
+    throw new BrokerError(
+      "invalid_config",
+      `routes.${id}.approvalPolicy must be on-request or never`,
+    );
+  }
+  if (maxAccessValue === "inherit" && approvalPolicyValue === "on-request") {
+    throw new BrokerError(
+      "invalid_config",
+      `routes.${id}.approvalPolicy cannot be on-request when maxAccess is inherit`,
+    );
+  }
   const effortValue = value.reasoningEffort;
   if (
     effortValue !== undefined &&
@@ -405,6 +424,9 @@ function parseRoute(id: string, value: unknown): RouteConfig {
   };
   if (envKey) {
     route.envKey = envKey;
+  }
+  if (approvalPolicyValue) {
+    route.approvalPolicy = approvalPolicyValue as ApprovalPolicy;
   }
   if (contextWindowValue !== undefined) {
     route.contextWindow = contextWindowValue as number;

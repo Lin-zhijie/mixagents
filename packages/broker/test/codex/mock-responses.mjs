@@ -198,6 +198,26 @@ export async function startMockProvider() {
         finish(response, id, [message(`msg_${counter}`, "mock: command finished")]);
         return;
       }
+      if (directive === "read-file") {
+        if (record.functionOutputs.length === 0) {
+          const cmd =
+            process.platform === "win32"
+              ? "Get-Content probe.txt; Write-Output done"
+              : "cat probe.txt; echo done";
+          const call = commandCall(body?.tools, `call_read_${counter}`, cmd, false);
+          if (call) {
+            finish(response, id, [call]);
+            return;
+          }
+          finish(response, id, [message(`msg_${counter}`, "mock: no shell tool")]);
+          return;
+        }
+        const rawOut = record.functionOutputs.map((item) =>
+          typeof item.output === "string" ? item.output : JSON.stringify(item.output),
+        ).join("\n");
+        finish(response, id, [message(`msg_${counter}`, `mock read: ${rawOut}`)]);
+        return;
+      }
       const marker = /\[\[reply:([^\]]*)\]\]/.exec(record.userText)?.[1] ?? "ok";
       finish(response, id, [message(`msg_${counter}`, `mock final: ${marker}`)]);
     });

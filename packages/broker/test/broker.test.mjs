@@ -1156,3 +1156,80 @@ test("concurrent lookups in a fresh session share one runtime", async () => {
     await app.close();
   }
 });
+
+test("fixed routes can opt into approvalPolicy=never with isolated runtime and sandbox checks", async () => {
+  const baseRoute = {
+    description: "Fixed route",
+    provider: "fake_provider",
+    providerName: "Fake Provider",
+    model: "fake-model",
+    baseUrl: "http://127.0.0.1:19091",
+    envKey: "TEST_PROVIDER_KEY",
+    maxAccess: "workspace-write",
+  };
+  const defaultCfg = parseConfig({ routes: { r: baseRoute } }, "broker.json");
+  const neverCfg = parseConfig(
+    { routes: { r: { ...baseRoute, approvalPolicy: "never" } } },
+    "broker.json",
+  );
+  assert.match(renderRuntimeConfig(defaultCfg.routes[0]), /approval_policy = "on-request"/);
+  assert.match(renderRuntimeConfig(neverCfg.routes[0]), /approval_policy = "never"/);
+  assert.notEqual(
+    runtimeIdFor(defaultCfg.routes[0], "read-only"),
+    runtimeIdFor(neverCfg.routes[0], "read-only"),
+  );
+  assert.throws(
+    () =>
+      parseConfig(
+        { routes: { r: { ...baseRoute, approvalPolicy: "auto" } } },
+        "broker.json",
+      ),
+    { code: "invalid_config" },
+  );
+  assert.throws(
+    () =>
+      parseConfig(
+        { routes: { r: { ...baseRoute, maxAccess: "inherit", approvalPolicy: "on-request" } } },
+        "broker.json",
+      ),
+    { code: "invalid_config" },
+  );
+
+  const app = await harness({ maxAccess: "workspace-write", approvalPolicy: "never" });
+  try {
+    const spawned = await app.broker.spawnAgent({
+      route: "test-route",
+      task: "approval task",
+      cwd: app.workspace,
+    });
+    const { runtimeId } = parseAgentId(spawned.agentId);
+    const runtimeConfig = await readFile(
+      path.join(app.dataDir, "runtimes", runtimeId, "config.toml"),
+      "utf8",
+    );
+    assert.match(runtimeConfig, /approval_policy = "never"/);
+    const waited = await app.broker.waitAgents([spawned.agentId], 2_000);
+    assert.equal(waited.agents[0].status, "failed");
+    assert.match(waited.agents[0].error ?? "", /cannot request sandbox exceptions/);
+  } finally {
+    await app.close();
+  }
+
+  const wider = await harness({
+    maxAccess: "workspace-write",
+    approvalPolicy: "never",
+    model: "force-wider-sandbox",
+  });
+  try {
+    await assert.rejects(
+      wider.broker.spawnAgent({
+        route: "test-route",
+        task: "must not run",
+        cwd: wider.workspace,
+      }),
+      { code: "permission_mismatch" },
+    );
+  } finally {
+    await wider.close();
+  }
+});

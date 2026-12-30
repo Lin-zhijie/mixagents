@@ -11,6 +11,7 @@ import { BROKER_VERSION } from "./version.js";
 import type {
   Access,
   AgentSnapshot,
+  ApprovalPolicy,
   HostPermissions,
   PendingInteraction,
   ProcessSpec,
@@ -85,11 +86,15 @@ function tomlInlineStringMap(values: Record<string, string>): string {
   return `{ ${entries.join(", ")} }`;
 }
 
+export function effectiveApprovalPolicy(route: RouteConfig): ApprovalPolicy {
+  return route.maxAccess === "inherit" ? "never" : (route.approvalPolicy ?? "on-request");
+}
+
 export function renderRuntimeConfig(route: RouteConfig, access?: Access): string {
   const approvalPolicy =
-    route.maxAccess === "inherit" && access !== "danger-full-access"
-      ? "never"
-      : "on-request";
+    route.maxAccess === "inherit" && access === "danger-full-access"
+      ? "on-request"
+      : effectiveApprovalPolicy(route);
   const lines = [
     `model = ${tomlString(route.model)}`,
     `model_provider = ${tomlString(route.provider)}`,
@@ -156,6 +161,7 @@ export function runtimeIdFor(route: RouteConfig, access: Access, inherited?: Hos
           envKey: route.envKey ?? null,
           envHttpHeaders: route.envHttpHeaders,
           reasoningEffort: route.reasoningEffort ?? null,
+          ...(route.approvalPolicy ? { approvalPolicy: route.approvalPolicy } : {}),
           access,
           inherited,
         }),
@@ -536,7 +542,16 @@ export class AppServerRuntime extends EventEmitter {
 
   #permissionParams() {
     const { inherited } = this.spec.metadata;
-    if (!inherited) return { approvalPolicy: "on-request", sandbox: this.access };
+    if (!inherited) {
+      const approvalPolicy = effectiveApprovalPolicy(this.route);
+      return {
+        approvalPolicy,
+        sandbox: this.access,
+        ...(approvalPolicy === "never" && process.platform === "win32" && this.access !== "danger-full-access"
+          ? { config: { "windows.sandbox": "unelevated" } }
+          : {}),
+      };
+    }
     // MCP conveys the sandbox, not the parent's approval policy. Under
     // danger-full-access, require approval for untrusted commands and writes so
     // an inherited worker cannot silently bypass a parent's approval gate; under
@@ -555,7 +570,8 @@ export class AppServerRuntime extends EventEmitter {
 
   #verifyPermissions(response: unknown) {
     const { inherited } = this.spec.metadata;
-    if (!inherited) return;
+    const enforceNever = Boolean(inherited) || effectiveApprovalPolicy(this.route) === "never";
+    if (!enforceNever) return;
     const expected = {
       "danger-full-access": "dangerFullAccess",
       "workspace-write": "workspaceWrite",
@@ -568,7 +584,7 @@ export class AppServerRuntime extends EventEmitter {
         isRecord(sandbox) && sandbox.type === expected) {
       if (this.access === "danger-full-access") return;
       if (sandbox.networkAccess === false) {
-        if (this.access === "read-only") return;
+        if (this.access === "read-only" || !inherited) return;
         const roots = inherited.workspaceRoots.length ? inherited.workspaceRoots : [response.cwd];
         const within = (value: unknown) => typeof value === "string" &&
           roots.some((root) => typeof root === "string" && path.relative(root, value) === "");
@@ -578,7 +594,12 @@ export class AppServerRuntime extends EventEmitter {
             Array.isArray(sandbox.writableRoots) && sandbox.writableRoots.every(within)) return;
       }
     }
-    throw new BrokerError("permission_mismatch", "App Server did not apply the inherited sandbox");
+    throw new BrokerError(
+      "permission_mismatch",
+      inherited
+        ? "App Server did not apply the inherited sandbox"
+        : "App Server did not apply the configured sandbox",
+    );
   }
 
   async startAgent(task: string, cwd: string): Promise<AgentSnapshot> {
@@ -681,7 +702,9 @@ export class AppServerRuntime extends EventEmitter {
         threadId,
         model: this.route.model,
         modelProvider: this.route.provider,
-        ...(this.spec.metadata.inherited ? this.#permissionParams() : {}),
+        ...(this.spec.metadata.inherited || effectiveApprovalPolicy(this.route) === "never"
+          ? this.#permissionParams()
+          : {}),
       });
       this.#verifyPermissions(response);
       const thread = threadFromResult(response);
@@ -934,11 +957,19 @@ export class AppServerRuntime extends EventEmitter {
       );
     }
     agent.lastHeardAt = Date.now();
-    if (this.spec.metadata.inherited && this.access !== "danger-full-access" && (
+    const rejectApprovals =
+      (this.spec.metadata.inherited && this.access !== "danger-full-access") ||
+      (!this.spec.metadata.inherited && effectiveApprovalPolicy(this.route) === "never");
+    if (rejectApprovals && (
       method.endsWith("/requestApproval") || method === "execCommandApproval" ||
       method === "applyPatchApproval"
     )) {
-      throw new BrokerError("access_denied", "Inherited workers cannot request sandbox exceptions");
+      throw new BrokerError(
+        "access_denied",
+        this.spec.metadata.inherited
+          ? "Inherited workers cannot request sandbox exceptions"
+          : "Workers with approvalPolicy=never cannot request sandbox exceptions",
+      );
     }
     return new Promise((resolve, reject) => {
       agent.interactions.push({
