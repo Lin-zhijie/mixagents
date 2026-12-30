@@ -19,6 +19,7 @@ The two sources differ on disk isolation:
 
 - **Environment variables** stay off disk and are stripped from worker shell commands. Exclude `MIXAGENTS_BROKER_CREDENTIALS_JSON` from the parent Codex session's `shell_environment_policy` and inject it from a launcher or secret manager rather than shell history.
 - **`credentials.json`** sits on disk in the same threat surface as `~/.codex/auth.json`. Codex's `read-only` sandbox does not block reads outside `cwd`, so on a multi-route setup a worker on one provider could read another route's key from disk. Use environment injection if cross-route key isolation matters.
+- **Built-in ChatGPT login (`auth: "chatgpt"`)** stores its dedicated OAuth session at `<dataDir>/openai-chatgpt/auth.json` (separate from `~/.codex` to avoid config pollution and refresh-token rotation conflicts), runs App Server with `--forced-login-method chatgpt`, excludes `OPENAI_API_KEY`, and rejects custom `baseUrl` overrides. Like `credentials.json` and `~/.codex/auth.json`, it shares the local user's file-read surface.
 
 ## Workspace access
 

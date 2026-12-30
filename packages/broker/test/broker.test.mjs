@@ -7,11 +7,13 @@ import { fileURLToPath } from "node:url";
 
 import { Broker } from "../plugin/mixagents-broker/dist/broker.js";
 import {
+  encodeAgentId,
   parseAgentId,
   renderRuntimeConfig,
   runtimeIdFor,
 } from "../plugin/mixagents-broker/dist/app-server.js";
 import {
+  chatgptAuthHome,
   loadCredentialEnvironment,
   materializeCredentialEnvironment,
   parseConfig,
@@ -1231,5 +1233,161 @@ test("fixed routes can opt into approvalPolicy=never with isolated runtime and s
     );
   } finally {
     await wider.close();
+  }
+});
+
+test("chatgpt auth routes validate config and render built-in openai config", () => {
+  const cfg = parseConfig(
+    {
+      routes: {
+        official: {
+          description: "Codex ChatGPT official login",
+          auth: "chatgpt",
+          model: "gpt-5.4",
+          maxAccess: "workspace-write",
+          approvalPolicy: "never",
+          reasoningEffort: "high",
+        },
+      },
+    },
+    "broker.json",
+  );
+  assert.equal(cfg.routes[0].auth, "chatgpt");
+  assert.equal(cfg.routes[0].provider, "openai");
+  assert.equal(cfg.routes[0].providerName, "OpenAI");
+  assert.equal(cfg.routes[0].baseUrl, undefined);
+
+  const toml = renderRuntimeConfig(cfg.routes[0]);
+  assert.match(toml, /model_provider = "openai"/);
+  assert.match(toml, /cli_auth_credentials_store = "file"/);
+  assert.match(toml, /"OPENAI_API_KEY" = "exclude"/);
+  assert.doesNotMatch(toml, /\[model_providers\./);
+
+  for (const bad of [
+    { auth: "oauth", model: "gpt-5.4" },
+    { auth: "chatgpt", provider: "other", model: "gpt-5.4" },
+    { auth: "chatgpt", model: "gpt-5.4", baseUrl: "https://example.com/v1" },
+    { auth: "chatgpt", model: "gpt-5.4", envKey: "OPENAI_API_KEY" },
+    { auth: "chatgpt", model: "gpt-5.4", envHttpHeaders: { Authorization: "OPENAI_API_KEY" } },
+  ]) {
+    assert.throws(
+      () =>
+        parseConfig(
+          { routes: { bad: { description: "Bad route", ...bad } } },
+          "broker.json",
+        ),
+      { code: "invalid_config" },
+    );
+  }
+});
+
+test("chatgpt auth routes share one App Server, isolate threads per runtime, and enforce login", async () => {
+  const app = await harness(
+    {},
+    {
+      "codex-ro": {
+        description: "Official read-only",
+        auth: "chatgpt",
+        model: "gpt-5.4",
+        maxAccess: "read-only",
+        approvalPolicy: "never",
+        reasoningEffort: "medium",
+      },
+      "codex-rw": {
+        description: "Official workspace-write",
+        auth: "chatgpt",
+        model: "gpt-5.4-mini",
+        maxAccess: "workspace-write",
+        approvalPolicy: "never",
+        reasoningEffort: "high",
+      },
+    },
+  );
+  const authHome = chatgptAuthHome(app.dataDir);
+  const extraOptions = {
+    ...app.options,
+    environment: {
+      ...app.options.environment,
+      OPENAI_API_KEY: "sk-must-not-leak-to-chatgpt-worker",
+    },
+  };
+  let broker = await Broker.create(extraOptions);
+  let restarted;
+  try {
+    const beforeLogin = broker.routes().find((r) => r.id === "codex-ro");
+    assert.equal(beforeLogin.available, false);
+    assert.equal(beforeLogin.auth, "chatgpt");
+    assert.equal(beforeLogin.authError, "chatgpt_login_required");
+    await assert.rejects(
+      broker.spawnAgent({ route: "codex-ro", task: "hello", cwd: app.workspace }),
+      (err) => err?.code === "chatgpt_login_required" && err.message.includes("CODEX_HOME"),
+    );
+
+    // Non-ChatGPT auth file (e.g. API key login) must also be rejected via account/read.
+    await mkdir(authHome, { recursive: true });
+    await writeFile(path.join(authHome, "auth.json"), JSON.stringify({ auth_mode: "api" }), "utf8");
+    await assert.rejects(
+      broker.spawnAgent({ route: "codex-ro", task: "hello", cwd: app.workspace }),
+      { code: "chatgpt_login_required" },
+    );
+
+    // Valid ChatGPT login makes both routes available on one shared App Server process.
+    await writeFile(path.join(authHome, "auth.json"), JSON.stringify({ auth_mode: "chatgpt" }), "utf8");
+    assert.equal(broker.routes().find((r) => r.id === "codex-ro").available, true);
+
+    const roSpawned = await broker.spawnAgent({
+      route: "codex-ro",
+      task: "chatgpt audit ro",
+      cwd: app.workspace,
+    });
+    const rwSpawned = await broker.spawnAgent({
+      route: "codex-rw",
+      task: "chatgpt audit rw",
+      cwd: app.workspace,
+      access: "workspace-write",
+    });
+    const waited = await broker.waitAgents([roSpawned.agentId, rwSpawned.agentId], 2_000);
+    const done = await Promise.all([
+      broker.waitAgents([roSpawned.agentId], 2_000),
+      broker.waitAgents([rwSpawned.agentId], 2_000),
+    ]);
+    const roAudit = JSON.parse(done[0].agents[0].output);
+    const rwAudit = JSON.parse(done[1].agents[0].output);
+    assert.equal(roAudit.pid, rwAudit.pid, "chatgpt routes must share one App Server process");
+    assert.equal(roAudit.forcedLoginMethod, "chatgpt");
+    assert.equal(roAudit.openaiApiKey, false);
+    assert.equal(rwAudit.openaiApiKey, false);
+    assert.equal(roAudit.config.model_reasoning_effort, "medium");
+    assert.equal(rwAudit.config.model_reasoning_effort, "high");
+    assert.equal(waited.timedOut, false);
+
+    // list_agents must not duplicate threads across shared-CODEX_HOME runtimes.
+    const listed = await broker.listAgents();
+    const listedIds = listed.map((a) => a.agentId).sort();
+    assert.deepEqual(listedIds, [roSpawned.agentId, rwSpawned.agentId].sort());
+
+    // Forging an agentId with rw runtimeId + ro threadId must not access or elevate the ro thread.
+    const { threadId: roThreadId } = parseAgentId(roSpawned.agentId);
+    const { runtimeId: rwRuntimeId } = parseAgentId(rwSpawned.agentId);
+    const forgedId = encodeAgentId(rwRuntimeId, roThreadId);
+    const forgedSend = await broker.send(forgedId, "elevate");
+    assert.equal(forgedSend.status, "not_found");
+
+    // Restart Broker and confirm persisted threads recover cleanly on their original runtimes.
+    await broker.close();
+    restarted = await Broker.create(extraOptions);
+    const recoveredList = await restarted.listAgents();
+    assert.deepEqual(
+      recoveredList.map((a) => a.agentId).sort(),
+      [roSpawned.agentId, rwSpawned.agentId].sort(),
+    );
+    await restarted.send(rwSpawned.agentId, "follow-up after restart");
+    const continued = await restarted.waitAgents([rwSpawned.agentId], 2_000);
+    assert.equal(continued.agents[0].status, "completed");
+    assert.equal(continued.agents[0].output, "result:follow-up after restart");
+  } finally {
+    await restarted?.close();
+    await broker.close();
+    await app.close();
   }
 });

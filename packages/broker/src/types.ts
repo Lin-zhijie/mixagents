@@ -5,6 +5,7 @@ export type JsonObject = { [key: string]: JsonValue };
 export type RouteAccess = "read-only" | "workspace-write" | "inherit";
 export type Access = Exclude<RouteAccess, "inherit"> | "danger-full-access";
 export type ApprovalPolicy = "on-request" | "never";
+export type RouteAuth = "env" | "chatgpt";
 
 /** Obtained from the MCP host on this call, never from tool arguments. */
 export interface HostPermissions {
@@ -31,11 +32,12 @@ export type ReasoningEffort =
 export interface RouteConfig {
   id: string;
   description: string;
+  auth?: RouteAuth;
   provider: string;
   providerName: string;
   model: string;
   contextWindow?: number;
-  baseUrl: string;
+  baseUrl?: string;
   envKey?: string;
   envHttpHeaders: Record<string, string>;
   tags: string[];
@@ -56,12 +58,14 @@ export interface BrokerConfig {
 export interface RouteView {
   id: string;
   description: string;
+  auth?: RouteAuth;
   provider: string;
   model: string;
   contextWindow?: number;
   tags: string[];
   available: boolean;
   missingEnvironment: string[];
+  authError?: string;
   maxAccess: RouteAccess;
   effectiveAccess?: Access;
   permissionError?: string;

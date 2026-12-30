@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, statSync } from "node:fs";
 import { access, readFile, realpath, stat } from "node:fs/promises";
 import { homedir, platform } from "node:os";
 import path from "node:path";
@@ -12,6 +12,7 @@ import type {
   HostPermissions,
   ReasoningEffort,
   RouteAccess,
+  RouteAuth,
   RouteConfig,
   RouteView,
 } from "./types.js";
@@ -20,6 +21,7 @@ const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ACCESS_VALUES = new Set<RouteAccess>(["read-only", "workspace-write", "inherit"]);
 const APPROVAL_POLICY_VALUES = new Set<ApprovalPolicy>(["on-request", "never"]);
+const AUTH_VALUES = new Set<RouteAuth>(["env", "chatgpt"]);
 const EFFORT_VALUES = new Set<ReasoningEffort>([
   "low",
   "medium",
@@ -141,6 +143,26 @@ export function defaultDataDir(environment = process.env): string {
   }
   const root = environment.XDG_STATE_HOME ?? path.join(homedir(), ".local", "state");
   return path.join(root, "mixagents-broker");
+}
+
+export function chatgptAuthHome(dataDir: string): string {
+  return path.join(dataDir, "openai-chatgpt");
+}
+
+export function chatgptLoginHint(dataDir: string): string {
+  const home = chatgptAuthHome(dataDir);
+  if (platform() === "win32") {
+    return `$env:CODEX_HOME="${home}"; codex login -c cli_auth_credentials_store=file`;
+  }
+  return `CODEX_HOME=${JSON.stringify(home)} codex login -c cli_auth_credentials_store=file`;
+}
+
+export function hasChatgptAuthFile(dataDir: string): boolean {
+  try {
+    return statSync(path.join(chatgptAuthHome(dataDir), "auth.json")).isFile();
+  } catch {
+    return false;
+  }
 }
 
 function hasEnvironmentValue(
@@ -326,39 +348,84 @@ function parseRoute(id: string, value: unknown): RouteConfig {
     }
   }
 
-  const provider = stringValue(value.provider, `routes.${id}.provider`);
-  if (!IDENTIFIER.test(provider)) {
-    throw new BrokerError(
-      "invalid_config",
-      `routes.${id}.provider must match ${IDENTIFIER.source}`,
-    );
+  const authValue = value.auth;
+  if (
+    authValue !== undefined &&
+    (typeof authValue !== "string" || !AUTH_VALUES.has(authValue as RouteAuth))
+  ) {
+    throw new BrokerError("invalid_config", `routes.${id}.auth must be env or chatgpt`);
   }
-  const baseUrl = stringValue(value.baseUrl, `routes.${id}.baseUrl`);
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(baseUrl);
-  } catch {
-    throw new BrokerError("invalid_config", `routes.${id}.baseUrl is not a valid URL`);
-  }
-  if (parsedUrl.username || parsedUrl.password) {
-    throw new BrokerError(
-      "inline_credential_forbidden",
-      `routes.${id}.baseUrl must not contain credentials`,
-    );
-  }
-  const localHttp =
-    parsedUrl.protocol === "http:" &&
-    ["localhost", "127.0.0.1", "::1"].includes(parsedUrl.hostname);
-  if (parsedUrl.protocol !== "https:" && !localHttp) {
-    throw new BrokerError(
-      "invalid_config",
-      `routes.${id}.baseUrl must use HTTPS, except for a loopback test endpoint`,
-    );
-  }
+  const isChatgptAuth = authValue === "chatgpt";
 
-  const envKey = optionalString(value.envKey, `routes.${id}.envKey`);
-  if (envKey) {
-    validateCredentialEnvName(envKey, `routes.${id}.envKey`);
+  let provider: string;
+  let baseUrl: string | undefined;
+  let envKey: string | undefined;
+  let envHttpHeaders: Record<string, string>;
+
+  if (isChatgptAuth) {
+    provider = optionalString(value.provider, `routes.${id}.provider`) ?? "openai";
+    if (provider !== "openai") {
+      throw new BrokerError(
+        "invalid_config",
+        `routes.${id}.provider must be "openai" when auth is chatgpt`,
+      );
+    }
+    if (value.baseUrl !== undefined) {
+      throw new BrokerError(
+        "invalid_config",
+        `routes.${id}.baseUrl cannot be set when auth is chatgpt`,
+      );
+    }
+    if (value.envKey !== undefined) {
+      throw new BrokerError(
+        "invalid_config",
+        `routes.${id}.envKey cannot be set when auth is chatgpt`,
+      );
+    }
+    if (value.envHttpHeaders !== undefined) {
+      throw new BrokerError(
+        "invalid_config",
+        `routes.${id}.envHttpHeaders cannot be set when auth is chatgpt`,
+      );
+    }
+    envHttpHeaders = {};
+  } else {
+    provider = stringValue(value.provider, `routes.${id}.provider`);
+    if (!IDENTIFIER.test(provider)) {
+      throw new BrokerError(
+        "invalid_config",
+        `routes.${id}.provider must match ${IDENTIFIER.source}`,
+      );
+    }
+    const rawBaseUrl = stringValue(value.baseUrl, `routes.${id}.baseUrl`);
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawBaseUrl);
+    } catch {
+      throw new BrokerError("invalid_config", `routes.${id}.baseUrl is not a valid URL`);
+    }
+    if (parsedUrl.username || parsedUrl.password) {
+      throw new BrokerError(
+        "inline_credential_forbidden",
+        `routes.${id}.baseUrl must not contain credentials`,
+      );
+    }
+    const localHttp =
+      parsedUrl.protocol === "http:" &&
+      ["localhost", "127.0.0.1", "::1"].includes(parsedUrl.hostname);
+    if (parsedUrl.protocol !== "https:" && !localHttp) {
+      throw new BrokerError(
+        "invalid_config",
+        `routes.${id}.baseUrl must use HTTPS, except for a loopback test endpoint`,
+      );
+    }
+    baseUrl = parsedUrl.toString().replace(/\/$/, "");
+
+    envKey = optionalString(value.envKey, `routes.${id}.envKey`);
+    if (envKey) {
+      validateCredentialEnvName(envKey, `routes.${id}.envKey`);
+    }
+    envHttpHeaders = parseEnvironmentHeaders(value.envHttpHeaders, id);
   }
 
   const tagsValue = value.tags ?? [];
@@ -415,13 +482,19 @@ function parseRoute(id: string, value: unknown): RouteConfig {
     description: stringValue(value.description, `routes.${id}.description`),
     provider,
     providerName:
-      optionalString(value.providerName, `routes.${id}.providerName`) ?? provider,
+      optionalString(value.providerName, `routes.${id}.providerName`) ??
+      (isChatgptAuth ? "OpenAI" : provider),
     model: stringValue(value.model, `routes.${id}.model`),
-    baseUrl: parsedUrl.toString().replace(/\/$/, ""),
-    envHttpHeaders: parseEnvironmentHeaders(value.envHttpHeaders, id),
+    envHttpHeaders,
     tags: tagsValue.map((tag) => tag.trim()).filter(Boolean),
     maxAccess: maxAccessValue as RouteAccess,
   };
+  if (isChatgptAuth) {
+    route.auth = "chatgpt";
+  }
+  if (baseUrl) {
+    route.baseUrl = baseUrl;
+  }
   if (envKey) {
     route.envKey = envKey;
   }
@@ -511,6 +584,28 @@ export function routeView(
   config: BrokerConfig,
   environment = process.env,
 ): RouteView {
+  if (route.auth === "chatgpt") {
+    const loggedIn = hasChatgptAuthFile(config.dataDir);
+    const view: RouteView = {
+      id: route.id,
+      description: route.description,
+      auth: "chatgpt",
+      provider: route.provider,
+      model: route.model,
+      tags: [...route.tags],
+      available: loggedIn,
+      missingEnvironment: [],
+      maxAccess: route.maxAccess,
+      default: config.defaultRoute === route.id,
+    };
+    if (!loggedIn) {
+      view.authError = "chatgpt_login_required";
+    }
+    if (route.contextWindow !== undefined) {
+      view.contextWindow = route.contextWindow;
+    }
+    return view;
+  }
   const environmentNames = [
     ...(route.envKey ? [route.envKey] : []),
     ...Object.values(route.envHttpHeaders),

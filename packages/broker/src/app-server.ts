@@ -5,6 +5,7 @@ import path from "node:path";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 
 import { buildProcessInvocation, resolveCodexProcess } from "./codex-process.js";
+import { chatgptAuthHome, chatgptLoginHint } from "./config.js";
 import { BrokerError, errorMessage } from "./errors.js";
 import { JsonLinePeer, JsonRpcRemoteError } from "./jsonrpc.js";
 import { BROKER_VERSION } from "./version.js";
@@ -23,12 +24,14 @@ import type {
 
 const RUNTIME_METADATA_FILE = "runtime.json";
 const RUNTIME_CONFIG_FILE = "config.toml";
+const RUNTIME_THREADS_FILE = "threads.json";
 const AGENT_PREFIX = "broker";
 
 interface RuntimeSpec {
   metadata: RuntimeMetadata;
   directory: string;
   process: ProcessSpec;
+  sharedHost?: SharedChatgptHost;
 }
 
 interface InternalAgent {
@@ -90,7 +93,33 @@ export function effectiveApprovalPolicy(route: RouteConfig): ApprovalPolicy {
   return route.maxAccess === "inherit" ? "never" : (route.approvalPolicy ?? "on-request");
 }
 
+export function renderChatgptRuntimeConfig(): string {
+  return [
+    'model_provider = "openai"',
+    'approval_policy = "on-request"',
+    'cli_auth_credentials_store = "file"',
+    "",
+    "[features]",
+    "multi_agent = false",
+    "multi_agent_v2 = false",
+    "plugins = false",
+    "",
+    "[shell_environment_policy]",
+    'inherit = "core"',
+    "ignore_default_excludes = false",
+    "",
+    "[shell_environment_policy.filters]",
+    '"*_PROXY" = "exclude"',
+    '"NO_PROXY" = "exclude"',
+    '"OPENAI_API_KEY" = "exclude"',
+    "",
+  ].join("\n");
+}
+
 export function renderRuntimeConfig(route: RouteConfig, access?: Access): string {
+  if (route.auth === "chatgpt") {
+    return renderChatgptRuntimeConfig();
+  }
   const approvalPolicy =
     route.maxAccess === "inherit" && access === "danger-full-access"
       ? "on-request"
@@ -115,7 +144,7 @@ export function renderRuntimeConfig(route: RouteConfig, access?: Access): string
     "",
     `[model_providers.${route.provider}]`,
     `name = ${tomlString(route.providerName)}`,
-    `base_url = ${tomlString(route.baseUrl)}`,
+    `base_url = ${tomlString(route.baseUrl ?? "")}`,
     'wire_api = "responses"',
     "requires_openai_auth = false",
   );
@@ -154,10 +183,11 @@ export function runtimeIdFor(route: RouteConfig, access: Access, inherited?: Hos
     .update(
       JSON.stringify(
         stableValue({
+          ...(route.auth === "chatgpt" ? { auth: "chatgpt" } : {}),
           provider: route.provider,
           model: route.model,
           contextWindow: route.contextWindow ?? null,
-          baseUrl: route.baseUrl,
+          baseUrl: route.baseUrl ?? null,
           envKey: route.envKey ?? null,
           envHttpHeaders: route.envHttpHeaders,
           reasoningEffort: route.reasoningEffort ?? null,
@@ -359,10 +389,250 @@ function turnFromResult(result: unknown): ThreadTurn {
   return result.turn as unknown as ThreadTurn;
 }
 
+class SharedChatgptHost {
+  readonly dataDir: string;
+  readonly directory: string;
+  readonly #process: ProcessSpec;
+  readonly #environment: NodeJS.ProcessEnv;
+  readonly #runtimes = new Set<AppServerRuntime>();
+  #child: ChildProcessWithoutNullStreams | undefined;
+  #peer: JsonLinePeer | undefined;
+  #starting: Promise<void> | undefined;
+  #stopping = false;
+
+  constructor(dataDir: string, processSpec: ProcessSpec, environment: NodeJS.ProcessEnv) {
+    this.dataDir = dataDir;
+    this.directory = chatgptAuthHome(dataDir);
+    this.#process = processSpec;
+    this.#environment = environment;
+  }
+
+  register(runtime: AppServerRuntime): void {
+    this.#runtimes.add(runtime);
+  }
+
+  unregister(runtime: AppServerRuntime): void {
+    this.#runtimes.delete(runtime);
+  }
+
+  hasActiveTurn(): boolean {
+    for (const runtime of this.#runtimes) {
+      if (runtime.hasActiveTurn()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async start(): Promise<void> {
+    if (this.#peer) {
+      return;
+    }
+    if (this.#starting) {
+      return this.#starting;
+    }
+    this.#starting = this.#startProcess();
+    try {
+      await this.#starting;
+    } finally {
+      this.#starting = undefined;
+    }
+  }
+
+  async #startProcess(): Promise<void> {
+    this.#stopping = false;
+    await mkdir(this.directory, { recursive: true, mode: 0o700 });
+    await chmod(this.directory, 0o700).catch(() => undefined);
+    await atomicWrite(
+      path.join(this.directory, RUNTIME_CONFIG_FILE),
+      renderChatgptRuntimeConfig(),
+    );
+    await chmod(path.join(this.directory, RUNTIME_CONFIG_FILE), 0o600).catch(
+      () => undefined,
+    );
+
+    const args = [
+      ...this.#process.prefixArgs,
+      "app-server",
+      "--stdio",
+      "--strict-config",
+      "--forced-login-method",
+      "chatgpt",
+      "--disable",
+      "multi_agent",
+      "--disable",
+      "multi_agent_v2",
+      "--disable",
+      "plugins",
+    ];
+    const invocation = buildProcessInvocation(
+      this.#process,
+      args,
+      this.#environment,
+    );
+    const child = spawn(invocation.command, invocation.args, {
+      env: filteredChildEnvironment(
+        {
+          id: "openai-chatgpt",
+          description: "",
+          auth: "chatgpt",
+          provider: "openai",
+          providerName: "OpenAI",
+          model: "",
+          envHttpHeaders: {},
+          tags: [],
+          maxAccess: "read-only",
+        },
+        this.directory,
+        this.#environment,
+      ),
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+    });
+    this.#child = child;
+    try {
+      await once(child, "spawn");
+    } catch (error) {
+      this.#child = undefined;
+      const windowsHint =
+        process.platform === "win32"
+          ? " Configure codexBin in broker.json or MIXAGENTS_BROKER_CODEX_BIN with the full path to codex.exe."
+          : "";
+      throw new BrokerError(
+        "runtime_start_failed",
+        `Cannot launch App Server for Codex ChatGPT auth: ${errorMessage(error)}.${windowsHint}`,
+      );
+    }
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      if (this.#environment.MIXAGENTS_BROKER_DEBUG === "1") {
+        process.stderr.write(`[broker:openai-chatgpt] ${chunk}`);
+      }
+    });
+    const peer = new JsonLinePeer(child.stdout, child.stdin, "app-openai-chatgpt", {
+      bareMessages: true,
+    });
+    peer.setRequestHandler((method, params) => this.#dispatchRequest(method, params));
+    peer.setNotificationHandler((method, params) => this.#dispatchNotification(method, params));
+    peer.start();
+    this.#peer = peer;
+
+    child.once("exit", (code, signal) => {
+      const reason = new Error(
+        `App Server openai-chatgpt exited (${code ?? signal ?? "unknown"})`,
+      );
+      peer.close(reason);
+      if (this.#child !== child) {
+        return;
+      }
+      this.#peer = undefined;
+      this.#child = undefined;
+      if (!this.#stopping) {
+        for (const runtime of this.#runtimes) {
+          runtime.handleProcessExit(reason);
+        }
+      }
+    });
+
+    try {
+      await peer.request(
+        "initialize",
+        {
+          clientInfo: {
+            name: "mixagents_broker",
+            title: "MixAgents Broker",
+            version: BROKER_VERSION,
+          },
+          capabilities: { experimentalApi: true },
+        },
+        15_000,
+      );
+      peer.notify("initialized", {});
+      const accountResponse = await peer.request(
+        "account/read",
+        { refreshToken: false },
+        15_000,
+      );
+      const account =
+        isRecord(accountResponse) && isRecord(accountResponse.account)
+          ? accountResponse.account
+          : null;
+      if (!account || account.type !== "chatgpt") {
+        throw new BrokerError(
+          "chatgpt_login_required",
+          `Codex ChatGPT login is required in ${this.directory}. Run: ${chatgptLoginHint(this.dataDir)}`,
+        );
+      }
+    } catch (error) {
+      this.#stopping = true;
+      peer.close(error instanceof Error ? error : new Error(errorMessage(error)));
+      child.kill();
+      this.#peer = undefined;
+      this.#child = undefined;
+      this.#stopping = false;
+      if (error instanceof BrokerError) {
+        throw error;
+      }
+      throw new BrokerError(
+        "runtime_start_failed",
+        `Cannot start App Server for Codex ChatGPT auth: ${errorMessage(error)}`,
+      );
+    }
+  }
+
+  #ownerFor(params: unknown): AppServerRuntime | undefined {
+    if (!isRecord(params) || typeof params.threadId !== "string") {
+      return undefined;
+    }
+    for (const runtime of this.#runtimes) {
+      if (runtime.isAgentOwned(params.threadId)) {
+        return runtime;
+      }
+    }
+    return undefined;
+  }
+
+  #dispatchRequest(method: string, params: unknown): Promise<unknown> {
+    const owner = this.#ownerFor(params);
+    if (!owner) {
+      throw new BrokerError(
+        "unknown_interaction",
+        `App Server requested ${method} for an unknown Broker thread`,
+      );
+    }
+    return owner.handleServerRequest(method, params);
+  }
+
+  #dispatchNotification(method: string, params: unknown): void {
+    const owner = this.#ownerFor(params);
+    owner?.handleNotification(method, params);
+  }
+
+  request(method: string, params: unknown, timeoutMs = 30_000): Promise<unknown> {
+    if (!this.#peer) {
+      throw new BrokerError("runtime_unavailable", "Runtime openai-chatgpt is not running");
+    }
+    return this.#peer.request(method, params, timeoutMs);
+  }
+
+  async stop(): Promise<void> {
+    this.#stopping = true;
+    this.#peer?.close(new Error("Broker is stopping"));
+    this.#peer = undefined;
+    if (this.#child && this.#child.exitCode === null) {
+      this.#child.kill();
+    }
+    this.#child = undefined;
+  }
+}
+
 export class AppServerRuntime extends EventEmitter {
   readonly spec: RuntimeSpec;
   readonly #environment: NodeJS.ProcessEnv;
   readonly #agents = new Map<string, InternalAgent>();
+  readonly #ownedThreadIds = new Set<string>();
+  #threadWriteQueue: Promise<void> = Promise.resolve();
   #child: ChildProcessWithoutNullStreams | undefined;
   #peer: JsonLinePeer | undefined;
   #starting: Promise<void> | undefined;
@@ -373,6 +643,7 @@ export class AppServerRuntime extends EventEmitter {
     super();
     this.spec = spec;
     this.#environment = environment;
+    this.spec.sharedHost?.register(this);
   }
 
   get runtimeId(): string {
@@ -396,7 +667,74 @@ export class AppServerRuntime extends EventEmitter {
     this.emit("update");
   }
 
+  handleProcessExit(reason: Error): void {
+    if (this.#stopping) {
+      return;
+    }
+    for (const agent of this.#agents.values()) {
+      for (const interaction of agent.interactions.splice(0)) {
+        interaction.reject(reason);
+      }
+    }
+    this.#agents.clear();
+    this.#updated();
+  }
+
+  async #readPersistedThreadIds(): Promise<Set<string>> {
+    const ids = new Set(this.#ownedThreadIds);
+    try {
+      const parsed = JSON.parse(
+        await readFile(path.join(this.spec.directory, RUNTIME_THREADS_FILE), "utf8"),
+      ) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === "string" && item) {
+            ids.add(item);
+          }
+        }
+      }
+    } catch {
+      // No threads recorded for this runtime yet.
+    }
+    return ids;
+  }
+
+  async #recordOwnedThreadId(threadId: string): Promise<void> {
+    this.#ownedThreadIds.add(threadId);
+    const write = this.#threadWriteQueue.then(async () => {
+      await mkdir(this.spec.directory, { recursive: true, mode: 0o700 });
+      const ids = await this.#readPersistedThreadIds();
+      ids.add(threadId);
+      const filePath = path.join(this.spec.directory, RUNTIME_THREADS_FILE);
+      await atomicWrite(filePath, `${JSON.stringify([...ids].sort(), null, 2)}\n`);
+      await chmod(filePath, 0o600).catch(() => undefined);
+    });
+    this.#threadWriteQueue = write.catch(() => undefined);
+    await write;
+  }
+
+  async #ownsPersistedThread(threadId: string): Promise<boolean> {
+    if (this.#agents.has(threadId) || this.#ownedThreadIds.has(threadId)) {
+      return true;
+    }
+    const ids = await this.#readPersistedThreadIds();
+    return ids.has(threadId);
+  }
+
   async start(): Promise<void> {
+    if (this.spec.sharedHost) {
+      await mkdir(this.spec.directory, { recursive: true, mode: 0o700 });
+      await chmod(this.spec.directory, 0o700).catch(() => undefined);
+      await atomicWrite(
+        path.join(this.spec.directory, RUNTIME_METADATA_FILE),
+        `${JSON.stringify(this.spec.metadata, null, 2)}\n`,
+      );
+      await chmod(path.join(this.spec.directory, RUNTIME_METADATA_FILE), 0o600).catch(
+        () => undefined,
+      );
+      await this.spec.sharedHost.start();
+      return;
+    }
     if (this.#peer) {
       return;
     }
@@ -525,6 +863,10 @@ export class AppServerRuntime extends EventEmitter {
 
   async stop(): Promise<void> {
     this.#stopping = true;
+    if (this.spec.sharedHost) {
+      this.spec.sharedHost.unregister(this);
+      return;
+    }
     this.#peer?.close(new Error("Broker is stopping"));
     this.#peer = undefined;
     if (this.#child && this.#child.exitCode === null) {
@@ -534,37 +876,58 @@ export class AppServerRuntime extends EventEmitter {
   }
 
   #request(method: string, params: unknown, timeoutMs = 30_000): Promise<unknown> {
+    if (this.spec.sharedHost) {
+      return this.spec.sharedHost.request(method, params, timeoutMs);
+    }
     if (!this.#peer) {
       throw new BrokerError("runtime_unavailable", `Runtime ${this.runtimeId} is not running`);
     }
     return this.#peer.request(method, params, timeoutMs);
   }
 
+  #threadConfigOverrides(windowsSandbox: boolean): Record<string, unknown> | undefined {
+    const config: Record<string, unknown> = {};
+    if (this.route.auth === "chatgpt") {
+      if (this.route.reasoningEffort) {
+        config.model_reasoning_effort = this.route.reasoningEffort;
+      }
+      if (this.route.contextWindow !== undefined) {
+        config.model_context_window = this.route.contextWindow;
+      }
+    }
+    if (windowsSandbox) {
+      config["windows.sandbox"] = "unelevated";
+    }
+    return Object.keys(config).length > 0 ? config : undefined;
+  }
+
   #permissionParams() {
     const { inherited } = this.spec.metadata;
     if (!inherited) {
       const approvalPolicy = effectiveApprovalPolicy(this.route);
+      const config = this.#threadConfigOverrides(
+        approvalPolicy === "never" && process.platform === "win32" && this.access !== "danger-full-access",
+      );
       return {
         approvalPolicy,
         sandbox: this.access,
-        ...(approvalPolicy === "never" && process.platform === "win32" && this.access !== "danger-full-access"
-          ? { config: { "windows.sandbox": "unelevated" } }
-          : {}),
+        ...(config ? { config } : {}),
       };
     }
     // MCP conveys the sandbox, not the parent's approval policy. Under
     // danger-full-access, require approval for untrusted commands and writes so
     // an inherited worker cannot silently bypass a parent's approval gate; under
     // sandboxed modes, set "never" so the worker cannot request sandbox escapes.
+    const config = this.#threadConfigOverrides(
+      process.platform === "win32" && this.access !== "danger-full-access",
+    );
     return {
       approvalPolicy: this.access === "danger-full-access" ? "untrusted" : "never",
       sandbox: this.access,
       ...(this.access === "workspace-write" && inherited.workspaceRoots.length
         ? { runtimeWorkspaceRoots: inherited.workspaceRoots }
         : {}),
-      ...(process.platform === "win32" && this.access !== "danger-full-access"
-        ? { config: { "windows.sandbox": "unelevated" } }
-        : {}),
+      ...(config ? { config } : {}),
     };
   }
 
@@ -628,6 +991,10 @@ export class AppServerRuntime extends EventEmitter {
         "route_mismatch",
         `App Server created ${effectiveProvider ?? "unknown"}/${effectiveModel ?? "unknown"}, expected ${this.route.provider}/${this.route.model}`,
       );
+    }
+
+    if (this.spec.sharedHost) {
+      await this.#recordOwnedThreadId(thread.id);
     }
 
     const agent: InternalAgent = {
@@ -696,13 +1063,24 @@ export class AppServerRuntime extends EventEmitter {
     if (existing) {
       return existing;
     }
+    if (this.spec.sharedHost && !(await this.#ownsPersistedThread(threadId))) {
+      return {
+        threadId,
+        cwd: "",
+        status: "not_found",
+        ignoredTurnIds: new Set(),
+        interactions: [],
+      };
+    }
     await this.start();
     try {
       const response = await this.#request("thread/resume", {
         threadId,
         model: this.route.model,
         modelProvider: this.route.provider,
-        ...(this.spec.metadata.inherited || effectiveApprovalPolicy(this.route) === "never"
+        ...(this.spec.metadata.inherited ||
+        effectiveApprovalPolicy(this.route) === "never" ||
+        this.route.auth === "chatgpt"
           ? this.#permissionParams()
           : {}),
       });
@@ -836,6 +1214,15 @@ export class AppServerRuntime extends EventEmitter {
     if (owned) {
       return this.snapshot(owned);
     }
+    if (this.spec.sharedHost && !(await this.#ownsPersistedThread(threadId))) {
+      return this.snapshot({
+        threadId,
+        cwd: "",
+        status: "not_found",
+        ignoredTurnIds: new Set(),
+        interactions: [],
+      });
+    }
     await this.start();
     let thread: ThreadRecord;
     try {
@@ -918,6 +1305,10 @@ export class AppServerRuntime extends EventEmitter {
   }
 
   async listThreads(): Promise<ThreadRecord[]> {
+    const ownedIds = this.spec.sharedHost ? await this.#readPersistedThreadIds() : undefined;
+    if (ownedIds && ownedIds.size === 0) {
+      return [];
+    }
     await this.start();
     const threads: ThreadRecord[] = [];
     let cursor: string | null = null;
@@ -933,13 +1324,25 @@ export class AppServerRuntime extends EventEmitter {
         throw new BrokerError("app_server_protocol", "Invalid thread/list response");
       }
       for (const item of response.data) {
-        if (isRecord(item) && typeof item.id === "string") {
+        if (
+          isRecord(item) &&
+          typeof item.id === "string" &&
+          (!ownedIds || ownedIds.has(item.id))
+        ) {
           threads.push(item as unknown as ThreadRecord);
         }
       }
       cursor = typeof response.nextCursor === "string" ? response.nextCursor : null;
     } while (cursor);
     return threads;
+  }
+
+  handleServerRequest(method: string, params: unknown): Promise<unknown> {
+    return this.#queueServerRequest(method, params);
+  }
+
+  handleNotification(method: string, params: unknown): void {
+    this.#handleNotification(method, params);
   }
 
   #queueServerRequest(method: string, params: unknown): Promise<unknown> {
@@ -1033,6 +1436,7 @@ export class RuntimeManager {
   #process: ProcessSpec;
   readonly #processOverride: ProcessSpec | undefined;
   #environment: NodeJS.ProcessEnv;
+  #chatgptHost: SharedChatgptHost | undefined;
   readonly #runtimes = new Map<string, AppServerRuntime>();
   readonly #loading = new Map<string, Promise<AppServerRuntime>>();
 
@@ -1047,6 +1451,17 @@ export class RuntimeManager {
     this.#processOverride = processOverride;
     this.#process = processOverride ?? resolveCodexProcess(codexBin, environment);
     this.#environment = environment;
+  }
+
+  #getChatgptHost(): SharedChatgptHost {
+    if (!this.#chatgptHost) {
+      this.#chatgptHost = new SharedChatgptHost(
+        this.#dataDir,
+        this.#process,
+        this.#environment,
+      );
+    }
+    return this.#chatgptHost;
   }
 
   async updateConfiguration(
@@ -1072,6 +1487,11 @@ export class RuntimeManager {
         evictions.push(runtime.stop());
       }
     }
+    if (locationChanged && this.#chatgptHost && !this.#chatgptHost.hasActiveTurn()) {
+      const host = this.#chatgptHost;
+      this.#chatgptHost = undefined;
+      evictions.push(host.stop());
+    }
     await Promise.all(evictions);
   }
 
@@ -1091,7 +1511,12 @@ export class RuntimeManager {
       createdAt: new Date().toISOString(),
     };
     const runtime = new AppServerRuntime(
-      { metadata, directory, process: this.#process },
+      {
+        metadata,
+        directory,
+        process: this.#process,
+        ...(route.auth === "chatgpt" ? { sharedHost: this.#getChatgptHost() } : {}),
+      },
       this.#environment,
     );
     this.#runtimes.set(runtimeId, runtime);
@@ -1175,7 +1600,12 @@ export class RuntimeManager {
       throw new BrokerError("invalid_runtime", `Runtime metadata ${runtimeId} is invalid`);
     }
     return new AppServerRuntime(
-      { metadata, directory, process: this.#process },
+      {
+        metadata,
+        directory,
+        process: this.#process,
+        ...(metadata.route.auth === "chatgpt" ? { sharedHost: this.#getChatgptHost() } : {}),
+      },
       this.#environment,
     );
   }
@@ -1183,5 +1613,10 @@ export class RuntimeManager {
   async close(): Promise<void> {
     await Promise.all([...this.#runtimes.values()].map((runtime) => runtime.stop()));
     this.#runtimes.clear();
+    if (this.#chatgptHost) {
+      const host = this.#chatgptHost;
+      this.#chatgptHost = undefined;
+      await host.stop();
+    }
   }
 }

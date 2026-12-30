@@ -260,7 +260,16 @@ function startTurn(thread, text) {
       method: "turn/started",
       params: { threadId: thread.id, turn: turnPayload(turn) },
     });
-    if (text.includes("environment audit")) {
+    if (text.includes("chatgpt audit")) {
+      const idx = process.argv.indexOf("--forced-login-method");
+      const audit = JSON.stringify({
+        pid: process.pid,
+        forcedLoginMethod: idx >= 0 ? process.argv[idx + 1] : null,
+        openaiApiKey: Boolean(process.env.OPENAI_API_KEY),
+        config: thread.config ?? null,
+      });
+      setTimeout(() => complete(thread, turn, audit), 15);
+    } else if (text.includes("environment audit")) {
       const audit = JSON.stringify({
         selectedCredential: Boolean(process.env.TEST_PROVIDER_KEY),
         unrelatedCredential: Boolean(process.env.UNRELATED_SECRET),
@@ -330,12 +339,28 @@ function handle(request) {
     });
     return;
   }
+  if (method === "account/read") {
+    let account = null;
+    try {
+      const parsed = JSON.parse(readFileSync(path.join(home, "auth.json"), "utf8"));
+      if (parsed && typeof parsed === "object" && parsed.auth_mode === "chatgpt") {
+        account = { type: "chatgpt", email: "fake@example.com", planType: "pro" };
+      } else if (parsed && typeof parsed === "object" && parsed.auth_mode === "api") {
+        account = { type: "apiKey" };
+      }
+    } catch {
+      // No auth.json or unreadable.
+    }
+    response(id, { account, requiresOpenaiAuth: true });
+    return;
+  }
   if (method === "thread/start") {
     const thread = {
       id: `thread_${process.pid}_${nextId++}`,
       modelProvider: params.modelProvider,
       model: params.model === "force-mismatch" ? "substituted-model" : params.model,
       cwd: params.cwd,
+      config: params.config ?? null,
       preview: "",
       turns: [],
     };

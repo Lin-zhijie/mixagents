@@ -121,6 +121,36 @@ Choose whichever fits your setup (precedence when both exist: direct env vars > 
 
 Keep secrets out of `broker.json`, prompts, shell history, and git. Broker expands credentials in memory, passes each runtime only its own route's keys, and filters them out of worker shell commands. Disk-stored `credentials.json` shares the same local read surface as `~/.codex/auth.json`; see [SECURITY.md](SECURITY.md#credentials) for the tradeoff.
 
+### Built-in Codex ChatGPT login (`auth: "chatgpt"`)
+
+To run workers through your local Codex ChatGPT subscription (for example from a non-Codex MCP host without an OpenAI API key), set `"auth": "chatgpt"` and omit `baseUrl` and `envKey`:
+
+```json
+{
+  "routes": {
+    "codex-official": {
+      "description": "OpenAI GPT-5.4 via local Codex ChatGPT login.",
+      "auth": "chatgpt",
+      "model": "gpt-5.4",
+      "maxAccess": "workspace-write",
+      "approvalPolicy": "never"
+    }
+  }
+}
+```
+
+Broker keeps a dedicated `CODEX_HOME` at `<dataDir>/openai-chatgpt` shared across `auth: "chatgpt"` routes (never modifying `~/.codex` or competing with its refresh token), launches App Server with `--forced-login-method chatgpt`, and excludes `OPENAI_API_KEY`. Sign in once for that directory:
+
+```bash
+# Linux / macOS
+CODEX_HOME="$HOME/.local/state/mixagents-broker/openai-chatgpt" codex login -c cli_auth_credentials_store=file
+```
+
+```powershell
+# Windows PowerShell
+$env:CODEX_HOME="$env:LOCALAPPDATA\MixAgents\Broker\openai-chatgpt"; codex login -c cli_auth_credentials_store=file
+```
+
 ## Use
 
 Target a specific route:

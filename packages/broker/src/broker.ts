@@ -4,6 +4,8 @@ import { isDeepStrictEqual } from "node:util";
 
 import { RuntimeManager, runtimeIdFor, type AppServerRuntime } from "./app-server.js";
 import {
+  chatgptAuthHome,
+  chatgptLoginHint,
   defaultConfigPath,
   defaultCredentialsPath,
   loadConfig,
@@ -246,6 +248,12 @@ export class Broker {
     const route = requireRoute(this.config, routeId);
     const view = routeView(route, this.config, this.#environment);
     if (!view.available) {
+      if (route.auth === "chatgpt") {
+        throw new BrokerError(
+          "chatgpt_login_required",
+          `Route ${route.id} requires Codex ChatGPT login in ${chatgptAuthHome(this.config.dataDir)}. Run: ${chatgptLoginHint(this.config.dataDir)}`,
+        );
+      }
       throw new BrokerError(
         "credential_missing",
         `Route ${route.id} is missing environment variables: ${view.missingEnvironment.join(", ")}`,

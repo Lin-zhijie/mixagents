@@ -123,6 +123,36 @@ codex plugin add mixagents-broker@mixagents
 
 不要把密钥写进 `broker.json`、prompt、shell 历史或仓库。Broker 只在内存里展开凭据，每个 worker 进程只拿到自己那条 route 的 key，且 worker 跑的 shell 命令读不到这些环境变量。注意磁盘上的 `credentials.json` 和 `~/.codex/auth.json` 暴露面相同，具体安全边界见 [SECURITY.md](SECURITY.md#credentials)。
 
+### 使用本机 Codex ChatGPT 官方登录（`auth: "chatgpt"`）
+
+如果想在非 Codex 宿主（如 Antigravity）里直接通过 Codex 官方 ChatGPT 订阅调用模型、而不配 OpenAI API Key，可在 route 上设置 `"auth": "chatgpt"` 并省略 `baseUrl` 和 `envKey`：
+
+```json
+{
+  "routes": {
+    "codex-official": {
+      "description": "使用本机 Codex ChatGPT 官方登录调用 GPT-5.4。",
+      "auth": "chatgpt",
+      "model": "gpt-5.4",
+      "maxAccess": "workspace-write",
+      "approvalPolicy": "never"
+    }
+  }
+}
+```
+
+Broker 会为所有 `auth: "chatgpt"` 路线维护独立的 `<dataDir>/openai-chatgpt` 作为专用 `CODEX_HOME`（不碰 `~/.codex`，也不会与日常 Codex 终端争抢一次性 OAuth refresh token），并以 `--forced-login-method chatgpt` 启动且排除 `OPENAI_API_KEY`。首次使用前在该目录登录一次即可：
+
+```bash
+# Linux / macOS
+CODEX_HOME="$HOME/.local/state/mixagents-broker/openai-chatgpt" codex login -c cli_auth_credentials_store=file
+```
+
+```powershell
+# Windows PowerShell
+$env:CODEX_HOME="$env:LOCALAPPDATA\MixAgents\Broker\openai-chatgpt"; codex login -c cli_auth_credentials_store=file
+```
+
 ## 使用方式
 
 指定某条 route 干活：

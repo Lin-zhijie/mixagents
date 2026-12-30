@@ -774,3 +774,84 @@ describe("fixed route with approvalPolicy=never on a client without elicitation"
     assert.deepEqual(noElicitBroker.elicitations, []);
   });
 });
+
+describe("chatgpt auth route against real Codex App Server", () => {
+  let root;
+  let brokerClient;
+  let dataDir;
+  let workspace;
+
+  before(async () => {
+    root = await realpath(await mkdtemp(path.join(tmpdir(), "mixagents-broker-chatgpt-")));
+    workspace = path.join(root, "workspace");
+    dataDir = path.join(root, "state");
+    const configPath = path.join(root, "broker.json");
+    await mkdir(workspace, { recursive: true });
+    await writeFile(
+      configPath,
+      `${JSON.stringify(
+        {
+          defaultRoute: "codex-official",
+          workspaceRoots: [workspace],
+          dataDir,
+          codexBin,
+          routes: {
+            "codex-official": {
+              description: "Built-in OpenAI ChatGPT login",
+              auth: "chatgpt",
+              model: "gpt-5.4",
+              maxAccess: "read-only",
+              approvalPolicy: "never",
+            },
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    brokerClient = await launchBroker(
+      { root, workspace, dataDir, configPath, credentials: { OPENAI_API_KEY: "sk-ignored-for-chatgpt" } },
+      { elicitation: false },
+    );
+  });
+
+  after(async () => {
+    await brokerClient?.close();
+    if (root) await rm(root, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  promise("reports chatgpt_login_required before login and rejects API-key-only auth via account/read", async () => {
+    const listed = await brokerClient.call("routes");
+    const official = listed.routes.find((r) => r.id === "codex-official");
+    assert.equal(official?.available, false);
+    assert.equal(official?.auth, "chatgpt");
+    assert.equal(official?.authError, "chatgpt_login_required");
+
+    const refused = await brokerClient.refusal("spawn_agent", {
+      route: "codex-official",
+      task: "hello",
+      cwd: workspace,
+    });
+    assert.equal(refused.code, "chatgpt_login_required");
+
+    // Place an API-key-only auth.json so Broker launches real Codex App Server
+    // with --strict-config --forced-login-method chatgpt and checks account/read.
+    const authHome = path.join(dataDir, "openai-chatgpt");
+    await mkdir(authHome, { recursive: true });
+    await writeFile(
+      path.join(authHome, "auth.json"),
+      JSON.stringify({ auth_mode: "api", OPENAI_API_KEY: "sk-not-chatgpt" }),
+      "utf8",
+    );
+    const verified = await brokerClient.refusal("spawn_agent", {
+      route: "codex-official",
+      task: "hello",
+      cwd: workspace,
+    });
+    assert.equal(verified.code, "chatgpt_login_required", JSON.stringify(verified));
+    const rendered = await readFile(path.join(authHome, "config.toml"), "utf8");
+    assert.match(rendered, /model_provider = "openai"/);
+    assert.doesNotMatch(rendered, /\[model_providers\./);
+  });
+});
