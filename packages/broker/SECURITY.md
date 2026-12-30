@@ -43,6 +43,27 @@ On Linux, Codex's sandbox needs unprivileged user namespaces; see [README](READM
 
 Broker's state directory (`~/.local/state/mixagents-broker`, `%LOCALAPPDATA%\MixAgents\Broker`, or `MIXAGENTS_BROKER_DATA_DIR`) stores each worker's App Server thread history (assignments, read files, command outputs, and replies) with `0700`/`0600` permissions on POSIX. Treat it as private local data.
 
+The optional dashboard binds to a random port on `127.0.0.1`. Treat the
+launch URL as a secret. Its fragment authorizes the page to list sessions,
+launch local terminals and change settings. The page removes it from the
+address bar, keeps it in session storage, and authenticates API calls using
+an explicit bearer header. The server checks the Host and, for writes, the
+Origin. Stop the server with Ctrl+C when done.
+
+Session titles, paths and configuration can contain private information.
+Only metadata is sent to the browser. Codex displays the transcript in its
+own terminal. The server never returns stored key values to the page. A new
+value typed into the dashboard passes through the browser and local service
+to the configured credential store. Only use a trusted browser and keep
+the Broker configuration, runtime directories and terminal launcher private.
+
+The optional Windows example stores current-user DPAPI ciphertext in the
+`credentials` subdirectory of `MIXAGENTS_BROKER_DATA_DIR` (or its platform
+default). Aliases and HTTPS endpoints are visible on disk. Keep this directory
+private and outside workspaces. DPAPI does not protect against other programs
+running as the same Windows user. The launcher verifies the sealed alias and
+URL before injecting referenced keys into Broker's credential environment.
+
 ## Interruption
 
 `interrupt_agent` stops the local turn immediately, but an in-flight provider request may still finish and be billed.

@@ -17,6 +17,8 @@ codex plugin add mixagents-broker@mixagents
 
 Configure routes and credentials after installing; see the [Broker guide](packages/broker/README.md) ([简体中文](packages/broker/README.zh-CN.md)) and [Broker security notes](packages/broker/SECURITY.md).
 
+From a checkout, run `npm --prefix packages/broker ci` once, then `npm --prefix packages/broker run console`. The [local web dashboard](packages/broker/README.md#local-web-dashboard) shows session status, manages routes and key bindings, and opens a selected session in the native Codex CLI. If a route, key or workspace check prevents resume, the dashboard identifies the failed check.
+
 ## pi-dsh-mimic
 
 Standalone extension for [Pi](https://github.com/earendil-works/pi):

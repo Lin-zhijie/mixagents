@@ -17,6 +17,8 @@ codex plugin add mixagents-broker@mixagents
 
 装完后配好 route 和密钥就能用，具体步骤见 [Broker 使用说明](packages/broker/README.zh-CN.md)（[English](packages/broker/README.md)）。数据流向和本地权限边界见 [Broker 安全说明](packages/broker/SECURITY.md)。
 
+从源码仓库运行 `npm --prefix packages/broker ci` 后，执行 `npm --prefix packages/broker run console` 可打开[本地网页展示台](packages/broker/README.zh-CN.md#本地网页展示台)。在网页查看子会话状态、管理方案和凭据，点击会话即可在终端用原生 Codex CLI 打开。若无法恢复会话，展示台会提示检查原方案、密钥或工作目录。
+
 ## pi-dsh-mimic
 
 给 [Pi](https://github.com/earendil-works/pi) 用的独立扩展：
